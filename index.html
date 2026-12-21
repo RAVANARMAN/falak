@@ -87,6 +87,7 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
 <script>
 const $ = id => document.getElementById(id);
 const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', persona:'normal', customPersona:'', tts:'browser'};
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
@@ -166,7 +167,7 @@ async function askLLM(history){
   const errors = [];
   for(const k of KEYS.gemini){
     try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${k}`, {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${k}`, {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({
           systemInstruction:{parts:[{text:sys}]},
@@ -175,7 +176,7 @@ async function askLLM(history){
       });
       const j = await r.json();
       if(!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
-      return j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || 'উত্তর খালি এসেছে।';
+      return j.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || 'উত্তর খালি এসেছে।';
     } catch(e){ errors.push('Gemini: ' + e.message); }
   }
   for(const k of KEYS.groq){
