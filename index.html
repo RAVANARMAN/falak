@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Falak</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--fg:#eceff4;--mute:#8b93a5;--acc:#6ea8fe;--bad:#ff7b7b}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,"Noto Sans Bengali",sans-serif;background:var(--bg);color:var(--fg);height:100vh;height:100dvh;display:flex;flex-direction:column}
+header{padding:12px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #222}
+nav{display:flex;gap:6px;padding:8px;border-top:1px solid #222}
+nav button,.btn{background:var(--card);color:var(--fg);border:0;padding:10px 14px;border-radius:10px;font-size:15px;cursor:pointer}
+nav button{flex:1}
+nav button.on{background:var(--acc);color:#000}
+main{flex:1;overflow:auto;padding:12px}
+.msg{max-width:85%;padding:10px 12px;border-radius:12px;margin:6px 0;white-space:pre-wrap;line-height:1.5}
+.user{margin-left:auto;background:#24406b}
+.bot{background:var(--card)}
+.row{display:flex;gap:8px;margin:8px 0;align-items:center}
+input,textarea,select{width:100%;padding:10px;border-radius:10px;border:1px solid #333;background:#111;color:var(--fg);font-size:15px;margin:4px 0}
+label{font-size:14px;color:var(--mute)}
+#orb{width:160px;height:160px;border-radius:50%;margin:30px auto;background:radial-gradient(circle,#6ea8fe,#1d3b6e);transition:transform .2s}
+#orb.listen{animation:pulse 1s infinite}
+#orb.speak{animation:pulse .5s infinite}
+@keyframes pulse{50%{transform:scale(1.08)}}
+.mic{display:block;margin:0 auto;width:90px;height:90px;border-radius:50%;font-size:32px;border:0;background:var(--acc);cursor:pointer}
+.mic.on{background:var(--bad)}
+.hide{display:none!important}
+small{color:var(--mute)}
+hr{border:0;border-top:1px solid #222;margin:16px 0}
+</style>
+</head>
+<body>
+<header><b id="title">Falak</b><small id="status"></small></header>
+<main>
+  <section id="t-home">
+    <div id="orb"></div>
+    <button class="mic" id="mic" title="বলুন">🎙️</button>
+    <p style="text-align:center"><small id="live"></small></p>
+    <div id="lastReply" class="msg bot"></div>
+    <button class="btn hide" id="dl">⬇️ ফাইল ডাউনলোড</button>
+  </section>
+
+  <section id="t-chat" class="hide">
+    <div id="log"></div>
+    <div class="row"><input id="txt" placeholder="লিখুন..."><button class="btn" id="send">পাঠান</button></div>
+  </section>
+
+  <section id="t-memory" class="hide">
+    <small>উদাহরণ: "মনে রাখো আমার প্রিয় রঙ নীল"</small>
+    <div class="row"><input id="memIn" placeholder="নতুন মেমোরি"><button class="btn" id="memAdd">যোগ</button></div>
+    <div id="memList"></div>
+  </section>
+
+  <section id="t-settings" class="hide">
+    <label>আপনার নাম</label><input id="sName">
+    <label>সহকারীর নাম</label><input id="sAsst">
+    <label>ভাষা (ভয়েস ইনপুট)</label>
+    <select id="sLang"><option value="bn">বাংলা</option><option value="en">English</option></select>
+    <label>পার্সোনা</label>
+    <select id="sPersona"><option value="normal">Normal</option><option value="pro">Pro</option><option value="gf">Friendly</option><option value="custom">Custom</option></select>
+    <textarea id="sCustom" rows="3" placeholder="নিজের পার্সোনালিটি (Custom হলে)"></textarea>
+    <label>কণ্ঠস্বর (TTS)</label>
+    <select id="sTts"><option value="browser">ফোনের ভয়েস (বাংলা সহ)</option><option value="deepgram">Deepgram Aura (শুধু ইংরেজি)</option></select>
+    <button class="btn" id="saveSet">সেভ</button>
+    <hr>
+    <label>API key যোগ করুন (পাসফ্রেজ দিয়ে এনক্রিপ্ট হবে)</label>
+    <select id="kProv"><option value="gemini">Gemini</option><option value="groq">Groq</option><option value="deepgram">Deepgram</option></select>
+    <div class="row"><input id="kVal" placeholder="API key"><button class="btn" id="kAdd">যোগ</button></div>
+    <div id="kList"></div>
+    <hr>
+    <div class="row">
+      <button class="btn" id="exp">ব্যাকআপ</button>
+      <label class="btn">রিস্টোর<input type="file" id="imp" accept="application/json" hidden></label>
+    </div>
+    <button class="btn" id="clear">চ্যাট হিস্ট্রি মুছুন</button>
+  </section>
+</main>
+<nav>
+  <button data-t="home" class="on">Home</button>
+  <button data-t="chat">Chat</button>
+  <button data-t="memory">Memory</button>
+  <button data-t="settings">Settings</button>
+</nav>
+
+<script>
+const $ = id => document.getElementById(id);
+const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', persona:'normal', customPersona:'', tts:'browser'};
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+
+let S = {...DEF, ...load('falak.settings', {})};
+let MEM = load('falak.memory', []);
+let HIST = load('falak.history', []);
+let KEYS = {gemini:[], groq:[], deepgram:[]};
+let BLOB = load('falak.keys', null);   // encrypted keys
+let PASS = null;                        // passphrase, kept in memory only
+let ws = null, mctx = null, mstream = null, buf = '', busy = false, lastCode = null;
+
+function status(t){ $('status').textContent = t; }
+
+/* ---------- Encryption (AES-GCM, key from passphrase via PBKDF2) ---------- */
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function deriveKey(pass, salt){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:200000, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+}
+async function encryptKeys(pass, obj){
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(pass, salt);
+  const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, new TextEncoder().encode(JSON.stringify(obj)));
+  return {s:b64(salt), i:b64(iv), d:b64(ct)};
+}
+async function decryptKeys(pass, blob){
+  const key = await deriveKey(pass, unb64(blob.s));
+  const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv:unb64(blob.i)}, key, unb64(blob.d));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+async function unlock(){
+  if(!BLOB) return;
+  while(!PASS){
+    const p = prompt('পাসফ্রেজ লিখুন (API key খুলতে)');
+    if(p === null) return;
+    try { KEYS = {gemini:[], groq:[], deepgram:[], ...(await decryptKeys(p, BLOB))}; PASS = p; status(''); }
+    catch { alert('ভুল পাসফ্রেজ, আবার চেষ্টা করুন'); }
+  }
+  renderKeys();
+}
+
+/* ---------- Chat history ---------- */
+function addMsg(role, text){
+  HIST.push({role, text, t:Date.now()});
+  HIST = HIST.slice(-200);
+  save('falak.history', HIST);
+  renderChat();
+}
+function renderChat(){
+  const log = $('log');
+  log.innerHTML = '';
+  HIST.forEach(m => {
+    const d = document.createElement('div');
+    d.className = 'msg ' + (m.role === 'user' ? 'user' : 'bot');
+    d.textContent = m.text;
+    log.appendChild(d);
+  });
+  log.lastElementChild?.scrollIntoView();
+}
+
+/* ---------- LLM with key rotation: Gemini first, then Groq ---------- */
+function systemPrompt(){
+  const pers = {
+    normal: 'Be a helpful, balanced assistant.',
+    pro: 'Be concise, precise and expert.',
+    gf: 'Be warm, friendly and caring. Do not claim romantic feelings or exclusivity.',
+    custom: S.customPersona
+  }[S.persona] || '';
+  return `You are ${S.assistant}, a personal assistant for ${S.name}. Reply in the same language the user uses: Bengali, English, or mixed. Be honest, do not flatter, and say when you are not sure. ${pers}
+Keep voice replies short and natural. When asked for code or a document, put it in a fenced code block.
+${MEM.length ? 'Known facts about the user:\n- ' + MEM.join('\n- ') : ''}`;
+}
+async function askLLM(history){
+  const sys = systemPrompt();
+  for(const k of KEYS.gemini){
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${k}`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          systemInstruction:{parts:[{text:sys}]},
+          contents: history.map(m => ({role: m.role === 'user' ? 'user' : 'model', parts:[{text:m.text}]})),
+          tools:[{google_search:{}}]
+        })
+      });
+      if(!r.ok) throw new Error('Gemini ' + r.status);
+      const j = await r.json();
+      return j.candidates[0].content.parts.map(p => p.text || '').join('');
+    } catch(e){ status('Gemini key বদল হচ্ছে: ' + e.message); }
+  }
+  for(const k of KEYS.groq){
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', Authorization:'Bearer ' + k},
+        body: JSON.stringify({
+          model:'llama-3.3-70b-versatile',
+          messages:[{role:'system', content:sys}, ...history.map(m => ({role: m.role === 'user' ? 'user' : 'assistant', content:m.text}))]
+        })
+      });
+      if(!r.ok) throw new Error('Groq ' + r.status);
+      const j = await r.json();
+      return j.choices[0].message.content;
+    } catch(e){ status('Groq key বদল হচ্ছে: ' + e.message); }
+  }
+  throw new Error('কোনো কাজ করা API key নেই, বা quota শেষ। Settings-এ key যোগ করুন।');
+}
+
+/* ---------- Handle a user message ---------- */
+async function handleUser(text){
+  text = text.trim();
+  if(!text || busy) return;
+  const m = text.match(/^(মনে রাখো|remember)[:,\s]+(.+)/i);
+  if(m){
+    MEM.push(m[2]); save('falak.memory', MEM); renderMem();
+    const r = 'ঠিক আছে, মনে রাখলাম।';
+    addMsg('user', text); addMsg('bot', r); say(r);
+    return;
+  }
+  addMsg('user', text);
+  busy = true; status('ভাবছি...');
+  try{
+    const reply = await askLLM(HIST.slice(-20));
+    addMsg('bot', reply);
+    showReply(reply);
+    say(reply);
+  } catch(e){
+    addMsg('bot', 'সমস্যা: ' + e.message);
+  }
+  busy = false; status('');
+}
+function showReply(t){
+  const code = t.match(/```(\w*)\n([\s\S]*?)```/);
+  lastCode = code ? {lang: code[1] || 'txt', body: code[2]} : null;
+  $('dl').classList.toggle('hide', !lastCode);
+  $('lastReply').textContent = t.replace(/```[\s\S]*?```/g, '[কোড/ফাইল নিচের বোতামে]');
+}
+$('dl').onclick = () => {
+  if(!lastCode) return;
+  const ext = /^\w{1,8}$/.test(lastCode.lang) ? lastCode.lang : 'txt';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lastCode.body], {type:'text/plain'}));
+  a.download = 'falak-output.' + ext;
+  a.click();
+};
+
+/* ---------- Text-to-speech ---------- */
+function say(text){
+  const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*#_`]/g, '');
+  $('orb').className = 'speak';
+  if(S.tts === 'deepgram' && KEYS.deepgram[0] && S.lang === 'en'){ speakDG(clean); return; }
+  speechSynthesis.cancel();
+  const parts = clean.split(/(?<=[।.!?])\s+/).filter(Boolean);
+  parts.forEach((s, i) => {
+    const u = new SpeechSynthesisUtterance(s);
+    u.lang = S.lang === 'bn' ? 'bn-BD' : 'en-US';
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.toLowerCase().startsWith(S.lang));
+    if(v) u.voice = v;
+    if(i === parts.length - 1) u.onend = () => { $('orb').className = ''; };
+    speechSynthesis.speak(u);
+  });
+}
+async function speakDG(text){
+  try{
+    const r = await fetch('https://api.deepgram.com/v1/speak?model=aura-2-thalia-en', {
+      method:'POST',
+      headers:{Authorization:'Token ' + KEYS.deepgram[0], 'Content-Type':'application/json'},
+      body: JSON.stringify({text})
+    });
+    if(!r.ok) throw new Error(r.status);
+    const a = new Audio(URL.createObjectURL(await r.blob()));
+    a.onended = () => { $('orb').className = ''; };
+    a.play();
+  } catch(e){ status('Deepgram TTS ব্যর্থ: ' + e.message); $('orb').className = ''; }
+}
+
+/* ---------- Voice input: mic -> Deepgram streaming STT ---------- */
+async function startListen(){
+  if(!KEYS.deepgram[0]){ alert('প্রথমে Settings-এ Deepgram key যোগ করুন'); return; }
+  speechSynthesis.cancel();
+  mstream = await navigator.mediaDevices.getUserMedia({audio:true});
+  mctx = new AudioContext({sampleRate:16000});
+  const src = mctx.createMediaStreamSource(mstream);
+  const proc = mctx.createScriptProcessor(4096, 1, 1);
+  const mute = mctx.createGain(); mute.gain.value = 0;
+  proc.onaudioprocess = e => {
+    if(!ws || ws.readyState !== 1) return;
+    const f = e.inputBuffer.getChannelData(0), out = new Int16Array(f.length);
+    for(let i = 0; i < f.length; i++){ const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+    ws.send(out.buffer);
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(mctx.destination);
+
+  const url = `wss://api.deepgram.com/v1/listen?model=nova-3&language=${S.lang}&encoding=linear16&sample_rate=${mctx.sampleRate}&channels=1&interim_results=true&smart_format=true&endpointing=400`;
+  ws = new WebSocket(url, ['token', KEYS.deepgram[0]]);
+  ws.onopen = () => { $('mic').classList.add('on'); $('orb').className = 'listen'; status('শুনছি...'); };
+  ws.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if(d.type !== 'Results') return;
+    const t = d.channel?.alternatives?.[0]?.transcript || '';
+    if(d.is_final){ buf += (buf ? ' ' : '') + t; $('live').textContent = buf; }
+    else { $('live').textContent = (buf + ' ' + t).trim(); }
+    if(d.speech_final && buf.trim()){
+      const q = buf.trim(); buf = ''; $('live').textContent = '';
+      stopListen(); handleUser(q);
+    }
+  };
+  ws.onerror = () => { status('Deepgram সংযোগ ব্যর্থ, key বা নেটওয়ার্ক দেখুন'); stopListen(); };
+}
+function stopListen(){
+  try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type:'CloseStream'})); } catch {}
+  try { ws && ws.close(); } catch {}
+  ws = null;
+  mstream && mstream.getTracks().forEach(t => t.stop());
+  mctx && mctx.close();
+  mstream = mctx = null;
+  $('mic').classList.remove('on'); $('orb').className = '';
+}
+$('mic').onclick = () => { if(ws) stopListen(); else startListen().catch(e => alert('মাইক্রোফোন: ' + e.message)); };
+
+/* ---------- Text chat ---------- */
+$('send').onclick = () => { const v = $('txt').value; $('txt').value = ''; handleUser(v); };
+$('txt').onkeydown = e => { if(e.key === 'Enter') $('send').click(); };
+
+/* ---------- Memory tab ---------- */
+function renderMem(){
+  const list = $('memList');
+  list.innerHTML = '';
+  MEM.forEach((m, i) => {
+    const r = document.createElement('div');
+    r.className = 'row';
+    const t = document.createElement('div');
+    t.style.flex = '1'; t.textContent = m;
+    const b = document.createElement('button');
+    b.className = 'btn'; b.textContent = '✕';
+    b.onclick = () => { MEM.splice(i, 1); save('falak.memory', MEM); renderMem(); };
+    r.append(t, b);
+    list.appendChild(r);
+  });
+}
+$('memAdd').onclick = () => {
+  const v = $('memIn').value.trim(); if(!v) return;
+  MEM.push(v); save('falak.memory', MEM); $('memIn').value = ''; renderMem();
+};
+
+/* ---------- Settings ---------- */
+function fillSettings(){
+  $('title').textContent = S.assistant;
+  $('sName').value = S.name; $('sAsst').value = S.assistant; $('sLang').value = S.lang;
+  $('sPersona').value = S.persona; $('sCustom').value = S.customPersona; $('sTts').value = S.tts;
+}
+$('saveSet').onclick = () => {
+  S = {name:$('sName').value || DEF.name, assistant:$('sAsst').value || DEF.assistant, lang:$('sLang').value,
+       persona:$('sPersona').value, customPersona:$('sCustom').value, tts:$('sTts').value};
+  save('falak.settings', S); fillSettings(); alert('সেভ হয়েছে');
+};
+function renderKeys(){
+  const list = $('kList');
+  list.innerHTML = '';
+  for(const p of Object.keys(KEYS)) KEYS[p].forEach((k, i) => {
+    const r = document.createElement('div'); r.className = 'row';
+    const t = document.createElement('small'); t.style.flex = '1'; t.textContent = p + ': ****' + k.slice(-4);
+    const b = document.createElement('button'); b.className = 'btn'; b.textContent = '✕';
+    b.onclick = async () => { KEYS[p].splice(i, 1); BLOB = await encryptKeys(PASS, KEYS); save('falak.keys', BLOB); renderKeys(); };
+    r.append(t, b); list.appendChild(r);
+  });
+}
+$('kAdd').onclick = async () => {
+  const prov = $('kProv').value, v = $('kVal').value.trim();
+  if(!v) return;
+  if(BLOB && !PASS){ alert('আগে পাসফ্রেজ দিয়ে keys খুলুন (পেজ রিলোড করে)'); return; }
+  if(!PASS){
+    const p = prompt('নতুন পাসফ্রেজ দিন। এটি ভুলে গেলে keys আর খোলা যাবে না।');
+    if(!p) return;
+    PASS = p;
+  }
+  KEYS[prov].push(v);
+  BLOB = await encryptKeys(PASS, KEYS); save('falak.keys', BLOB);
+  $('kVal').value = ''; renderKeys();
+};
+$('exp').onclick = () => {
+  const data = {settings:S, memory:MEM, history:HIST, keys:BLOB};
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:'application/json'}));
+  a.download = 'falak-backup.json'; a.click();
+};
+$('imp').onchange = async e => {
+  const f = e.target.files[0]; if(!f) return;
+  const d = JSON.parse(await f.text());
+  if(d.settings) save('falak.settings', d.settings);
+  if(d.memory) save('falak.memory', d.memory);
+  if(d.history) save('falak.history', d.history);
+  if(d.keys) save('falak.keys', d.keys);
+  location.reload();
+};
+$('clear').onclick = () => { if(confirm('চ্যাট হিস্ট্রি মুছবেন?')){ HIST = []; save('falak.history', HIST); renderChat(); } };
+
+/* ---------- Tabs ---------- */
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('main section').forEach(s => s.classList.toggle('hide', s.id !== 't-' + b.dataset.t));
+});
+
+/* ---------- Start ---------- */
+fillSettings(); renderMem(); renderChat(); renderKeys();
+if(!BLOB) status('Settings-এ API key যোগ করুন');
+unlock();
+</script>
+</body>
+</html>
