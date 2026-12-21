@@ -8,13 +8,13 @@
 :root{--bg:#0f1115;--card:#1a1d24;--fg:#eceff4;--mute:#8b93a5;--acc:#6ea8fe;--bad:#ff7b7b}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,"Noto Sans Bengali",sans-serif;background:var(--bg);color:var(--fg);height:100vh;height:100dvh;display:flex;flex-direction:column}
-header{padding:12px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #222}
+header{padding:12px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #222;gap:10px}
 nav{display:flex;gap:6px;padding:8px;border-top:1px solid #222}
 nav button,.btn{background:var(--card);color:var(--fg);border:0;padding:10px 14px;border-radius:10px;font-size:15px;cursor:pointer}
 nav button{flex:1}
 nav button.on{background:var(--acc);color:#000}
 main{flex:1;overflow:auto;padding:12px}
-.msg{max-width:85%;padding:10px 12px;border-radius:12px;margin:6px 0;white-space:pre-wrap;line-height:1.5}
+.msg{max-width:85%;padding:10px 12px;border-radius:12px;margin:6px 0;white-space:pre-wrap;line-height:1.5;word-break:break-word}
 .user{margin-left:auto;background:#24406b}
 .bot{background:var(--card)}
 .row{display:flex;gap:8px;margin:8px 0;align-items:center}
@@ -94,8 +94,8 @@ let S = {...DEF, ...load('falak.settings', {})};
 let MEM = load('falak.memory', []);
 let HIST = load('falak.history', []);
 let KEYS = {gemini:[], groq:[], deepgram:[]};
-let BLOB = load('falak.keys', null);   // encrypted keys
-let PASS = null;                        // passphrase, kept in memory only
+let BLOB = load('falak.keys', null);
+let PASS = null;
 let ws = null, mctx = null, mstream = null, buf = '', busy = false, lastCode = null;
 
 function status(t){ $('status').textContent = t; }
@@ -149,7 +149,7 @@ function renderChat(){
   log.lastElementChild?.scrollIntoView();
 }
 
-/* ---------- LLM with key rotation: Gemini first, then Groq ---------- */
+/* ---------- LLM: Gemini first, then Groq. Shows the real error from each provider ---------- */
 function systemPrompt(){
   const pers = {
     normal: 'Be a helpful, balanced assistant.',
@@ -163,20 +163,20 @@ ${MEM.length ? 'Known facts about the user:\n- ' + MEM.join('\n- ') : ''}`;
 }
 async function askLLM(history){
   const sys = systemPrompt();
+  const errors = [];
   for(const k of KEYS.gemini){
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${k}`, {
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({
           systemInstruction:{parts:[{text:sys}]},
-          contents: history.map(m => ({role: m.role === 'user' ? 'user' : 'model', parts:[{text:m.text}]})),
-          tools:[{google_search:{}}]
+          contents: history.map(m => ({role: m.role === 'user' ? 'user' : 'model', parts:[{text:m.text}]}))
         })
       });
-      if(!r.ok) throw new Error('Gemini ' + r.status);
       const j = await r.json();
-      return j.candidates[0].content.parts.map(p => p.text || '').join('');
-    } catch(e){ status('Gemini key বদল হচ্ছে: ' + e.message); }
+      if(!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
+      return j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || 'উত্তর খালি এসেছে।';
+    } catch(e){ errors.push('Gemini: ' + e.message); }
   }
   for(const k of KEYS.groq){
     try {
@@ -188,12 +188,12 @@ async function askLLM(history){
           messages:[{role:'system', content:sys}, ...history.map(m => ({role: m.role === 'user' ? 'user' : 'assistant', content:m.text}))]
         })
       });
-      if(!r.ok) throw new Error('Groq ' + r.status);
       const j = await r.json();
+      if(!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
       return j.choices[0].message.content;
-    } catch(e){ status('Groq key বদল হচ্ছে: ' + e.message); }
+    } catch(e){ errors.push('Groq: ' + e.message); }
   }
-  throw new Error('কোনো কাজ করা API key নেই, বা quota শেষ। Settings-এ key যোগ করুন।');
+  throw new Error(errors.length ? errors.join(' | ') : 'কোনো API key যোগ করা নেই');
 }
 
 /* ---------- Handle a user message ---------- */
