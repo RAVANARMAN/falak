@@ -29,6 +29,7 @@ label{font-size:14px;color:var(--mute)}
 .hide{display:none!important}
 small{color:var(--mute)}
 hr{border:0;border-top:1px solid #222;margin:16px 0}
+#diag{margin-top:14px;padding:10px;border-radius:10px;background:#111;color:#ffd58a;font-size:13px;white-space:pre-wrap;word-break:break-word;min-height:20px}
 </style>
 </head>
 <body>
@@ -38,6 +39,7 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
     <div id="orb"></div>
     <button class="mic" id="mic" title="বলুন">🎙️</button>
     <p style="text-align:center"><small id="live"></small></p>
+    <div id="diag"></div>
     <div id="lastReply" class="msg bot"></div>
     <button class="btn hide" id="dl">⬇️ ফাইল ডাউনলোড</button>
   </section>
@@ -58,6 +60,8 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
     <label>সহকারীর নাম</label><input id="sAsst">
     <label>ভাষা (ভয়েস ইনপুট)</label>
     <select id="sLang"><option value="bn">বাংলা</option><option value="en">English</option></select>
+    <label>STT মডেল (ভয়েস ইনপুট)</label>
+    <select id="sModel"><option value="nova-3">nova-3</option><option value="nova-2">nova-2</option></select>
     <label>পার্সোনা</label>
     <select id="sPersona"><option value="normal">Normal</option><option value="pro">Pro</option><option value="gf">Friendly</option><option value="custom">Custom</option></select>
     <textarea id="sCustom" rows="3" placeholder="নিজের পার্সোনালিটি (Custom হলে)"></textarea>
@@ -86,7 +90,7 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
 
 <script>
 const $ = id => document.getElementById(id);
-const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', persona:'normal', customPersona:'', tts:'browser'};
+const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', model:'nova-3', persona:'normal', customPersona:'', tts:'browser'};
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
@@ -100,6 +104,7 @@ let PASS = null;
 let ws = null, mctx = null, mstream = null, buf = '', busy = false, lastCode = null;
 
 function status(t){ $('status').textContent = t; }
+function diag(t){ $('diag').textContent = t; }
 
 /* ---------- Encryption (AES-GCM, key from passphrase via PBKDF2) ---------- */
 const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
@@ -150,7 +155,7 @@ function renderChat(){
   log.lastElementChild?.scrollIntoView();
 }
 
-/* ---------- LLM: Gemini first, then Groq. Shows the real error from each provider ---------- */
+/* ---------- LLM: Gemini first, then Groq ---------- */
 function systemPrompt(){
   const pers = {
     normal: 'Be a helpful, balanced assistant.',
@@ -268,9 +273,11 @@ async function speakDG(text){
 /* ---------- Voice input: mic -> Deepgram streaming STT ---------- */
 async function startListen(){
   if(!KEYS.deepgram[0]){ alert('প্রথমে Settings-এ Deepgram key যোগ করুন'); return; }
+  diag('শুরু হচ্ছে... মাইক্রোফোন চালু ও Deepgram-এ সংযোগ করা হচ্ছে।');
   speechSynthesis.cancel();
   mstream = await navigator.mediaDevices.getUserMedia({audio:true});
   mctx = new AudioContext({sampleRate:16000});
+  if(mctx.state === 'suspended') await mctx.resume();
   const src = mctx.createMediaStreamSource(mstream);
   const proc = mctx.createScriptProcessor(4096, 1, 1);
   const mute = mctx.createGain(); mute.gain.value = 0;
@@ -282,11 +289,27 @@ async function startListen(){
   };
   src.connect(proc); proc.connect(mute); mute.connect(mctx.destination);
 
-  const url = `wss://api.deepgram.com/v1/listen?model=nova-3&language=${S.lang}&encoding=linear16&sample_rate=${mctx.sampleRate}&channels=1&interim_results=true&smart_format=true&endpointing=400`;
-  ws = new WebSocket(url, ['token', KEYS.deepgram[0]]);
-  ws.onopen = () => { $('mic').classList.add('on'); $('orb').className = 'listen'; status('শুনছি...'); };
+  const params = new URLSearchParams({
+    model: S.model,
+    language: S.lang,
+    encoding: 'linear16',
+    sample_rate: String(mctx.sampleRate),
+    channels: '1',
+    interim_results: 'true',
+    smart_format: 'true',
+    endpointing: '400'
+  });
+  const url = 'wss://api.deepgram.com/v1/listen?' + params.toString();
+  ws = new WebSocket(url, ['token', KEYS.deepgram[0].trim()]);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    $('mic').classList.add('on'); $('orb').className = 'listen';
+    status('শুনছি...'); diag('Deepgram সংযুক্ত হয়েছে। কথা বলুন।');
+  };
   ws.onmessage = e => {
     const d = JSON.parse(e.data);
+    if(d.type === 'Error' || d.err_code){ diag('Deepgram ত্রুটি: ' + (d.err_msg || d.description || JSON.stringify(d))); return; }
     if(d.type !== 'Results') return;
     const t = d.channel?.alternatives?.[0]?.transcript || '';
     if(d.is_final){ buf += (buf ? ' ' : '') + t; $('live').textContent = buf; }
@@ -296,7 +319,17 @@ async function startListen(){
       stopListen(); handleUser(q);
     }
   };
-  ws.onerror = () => { status('Deepgram সংযোগ ব্যর্থ, key বা নেটওয়ার্ক দেখুন'); stopListen(); };
+  ws.onerror = () => {
+    diag('WebSocket ত্রুটি। সম্ভাব্য কারণ: key ভুল, মডেল বা ভাষা সাপোর্ট না করা, বা নেটওয়ার্ক।');
+  };
+  const sock = ws;
+  ws.onclose = e => {
+    if(ws !== sock) return;
+    if(e.code !== 1000 && e.code !== 1005){
+      diag(`Deepgram বন্ধ হয়েছে। কোড: ${e.code}\nবার্তা: ${e.reason || '(কোনো বার্তা নেই)'}\nSettings-এ STT মডেল বদলে আবার চেষ্টা করুন।`);
+    }
+    stopListen();
+  };
 }
 function stopListen(){
   try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type:'CloseStream'})); } catch {}
@@ -307,7 +340,10 @@ function stopListen(){
   mstream = mctx = null;
   $('mic').classList.remove('on'); $('orb').className = '';
 }
-$('mic').onclick = () => { if(ws) stopListen(); else startListen().catch(e => alert('মাইক্রোফোন: ' + e.message)); };
+$('mic').onclick = () => {
+  if(ws){ stopListen(); return; }
+  startListen().catch(e => { diag('মাইক্রোফোন ত্রুটি: ' + e.message); });
+};
 
 /* ---------- Text chat ---------- */
 $('send').onclick = () => { const v = $('txt').value; $('txt').value = ''; handleUser(v); };
@@ -338,11 +374,11 @@ $('memAdd').onclick = () => {
 function fillSettings(){
   $('title').textContent = S.assistant;
   $('sName').value = S.name; $('sAsst').value = S.assistant; $('sLang').value = S.lang;
-  $('sPersona').value = S.persona; $('sCustom').value = S.customPersona; $('sTts').value = S.tts;
+  $('sModel').value = S.model; $('sPersona').value = S.persona; $('sCustom').value = S.customPersona; $('sTts').value = S.tts;
 }
 $('saveSet').onclick = () => {
   S = {name:$('sName').value || DEF.name, assistant:$('sAsst').value || DEF.assistant, lang:$('sLang').value,
-       persona:$('sPersona').value, customPersona:$('sCustom').value, tts:$('sTts').value};
+       model:$('sModel').value, persona:$('sPersona').value, customPersona:$('sCustom').value, tts:$('sTts').value};
   save('falak.settings', S); fillSettings(); alert('সেভ হয়েছে');
 };
 function renderKeys(){
