@@ -66,7 +66,9 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
     <select id="sPersona"><option value="normal">Normal</option><option value="pro">Pro</option><option value="gf">Friendly</option><option value="custom">Custom</option></select>
     <textarea id="sCustom" rows="3" placeholder="নিজের পার্সোনালিটি (Custom হলে)"></textarea>
     <label>কণ্ঠস্বর (TTS)</label>
-    <select id="sTts"><option value="browser">ফোনের ভয়েস (বাংলা সহ)</option><option value="deepgram">Deepgram Aura (শুধু ইংরেজি)</option></select>
+    <select id="sTts"><option value="deepgram">Deepgram Flux (Afsana, বাংলা)</option><option value="browser">ফোনের ভয়েস</option></select>
+    <label>Deepgram TTS model (ডিফল্ট: flux-afsana-bn)</label>
+    <input id="sTtsModel" placeholder="flux-afsana-bn">
     <button class="btn" id="saveSet">সেভ</button>
     <hr>
     <label>API key যোগ করুন (পাসফ্রেজ দিয়ে এনক্রিপ্ট হবে)</label>
@@ -90,12 +92,14 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
 
 <script>
 const $ = id => document.getElementById(id);
-const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', model:'nova-3', persona:'normal', customPersona:'', tts:'browser'};
+const DEF = {name:'বন্ধু', assistant:'Falak', lang:'bn', model:'nova-3', persona:'normal', customPersona:'', tts:'deepgram', ttsModel:'flux-afsana-bn'};
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let S = {...DEF, ...load('falak.settings', {})};
+if(!S.ttsModel) S.ttsModel = DEF.ttsModel;
+if(!localStorage.getItem('falak.fluxMigrated')){ S.tts = 'deepgram'; save('falak.settings', S); localStorage.setItem('falak.fluxMigrated','1'); }
 let MEM = load('falak.memory', []);
 let HIST = load('falak.history', []);
 let KEYS = {gemini:[], groq:[], deepgram:[]};
@@ -240,11 +244,14 @@ $('dl').onclick = () => {
   a.click();
 };
 
-/* ---------- Text-to-speech ---------- */
+/* ---------- Text-to-speech: Deepgram Flux (Bangla) or phone voice ---------- */
 function say(text){
-  const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*#_`]/g, '');
+  const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*#_`]/g, '').slice(0, 2000);
   $('orb').className = 'speak';
-  if(S.tts === 'deepgram' && KEYS.deepgram[0] && S.lang === 'en'){ speakDG(clean); return; }
+  if(S.tts === 'deepgram' && KEYS.deepgram[0]){ speakDG(clean); return; }
+  speakBrowser(clean);
+}
+function speakBrowser(clean){
   speechSynthesis.cancel();
   const parts = clean.split(/(?<=[।.!?])\s+/).filter(Boolean);
   parts.forEach((s, i) => {
@@ -258,16 +265,25 @@ function say(text){
 }
 async function speakDG(text){
   try{
-    const r = await fetch('https://api.deepgram.com/v1/speak?model=aura-2-thalia-en', {
+    const model = S.ttsModel || DEF.ttsModel;
+    const url = 'https://api.deepgram.com/v2/speak?model=' + encodeURIComponent(model) + '&expressivity=0';
+    const r = await fetch(url, {
       method:'POST',
-      headers:{Authorization:'Token ' + KEYS.deepgram[0], 'Content-Type':'application/json'},
+      headers:{Authorization:'Token ' + KEYS.deepgram[0].trim(), 'Content-Type':'application/json'},
       body: JSON.stringify({text})
     });
-    if(!r.ok) throw new Error(r.status);
+    if(!r.ok){
+      const msg = await r.text();
+      throw new Error('HTTP ' + r.status + ' ' + msg.slice(0, 200));
+    }
     const a = new Audio(URL.createObjectURL(await r.blob()));
     a.onended = () => { $('orb').className = ''; };
-    a.play();
-  } catch(e){ status('Deepgram TTS ব্যর্থ: ' + e.message); $('orb').className = ''; }
+    await a.play();
+  } catch(e){
+    status('Flux TTS ব্যর্থ, ফোনের ভয়েসে বলছি');
+    diag('TTS ত্রুটি: ' + e.message);
+    speakBrowser(text);
+  }
 }
 
 /* ---------- Voice input: mic -> Deepgram streaming STT ---------- */
@@ -299,8 +315,7 @@ async function startListen(){
     smart_format: 'true',
     endpointing: '400'
   });
-  const url = 'wss://api.deepgram.com/v1/listen?' + params.toString();
-  ws = new WebSocket(url, ['token', KEYS.deepgram[0].trim()]);
+  ws = new WebSocket('wss://api.deepgram.com/v1/listen?' + params.toString(), ['token', KEYS.deepgram[0].trim()]);
   ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
@@ -374,11 +389,13 @@ $('memAdd').onclick = () => {
 function fillSettings(){
   $('title').textContent = S.assistant;
   $('sName').value = S.name; $('sAsst').value = S.assistant; $('sLang').value = S.lang;
-  $('sModel').value = S.model; $('sPersona').value = S.persona; $('sCustom').value = S.customPersona; $('sTts').value = S.tts;
+  $('sModel').value = S.model; $('sPersona').value = S.persona; $('sCustom').value = S.customPersona;
+  $('sTts').value = S.tts; $('sTtsModel').value = S.ttsModel;
 }
 $('saveSet').onclick = () => {
   S = {name:$('sName').value || DEF.name, assistant:$('sAsst').value || DEF.assistant, lang:$('sLang').value,
-       model:$('sModel').value, persona:$('sPersona').value, customPersona:$('sCustom').value, tts:$('sTts').value};
+       model:$('sModel').value, persona:$('sPersona').value, customPersona:$('sCustom').value,
+       tts:$('sTts').value, ttsModel:$('sTtsModel').value.trim() || DEF.ttsModel};
   save('falak.settings', S); fillSettings(); alert('সেভ হয়েছে');
 };
 function renderKeys(){
