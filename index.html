@@ -133,7 +133,7 @@ async function unlock(){
   if(!BLOB) return;
   while(!PASS){
     const p = prompt('পাসফ্রেজ লিখুন (API key খুলতে)');
-    if(p === null) return;
+    if(p === null){ status('Keys লক আছে। পেজ রিলোড করে পাসফ্রেজ দিন।'); return; }
     try { KEYS = {gemini:[], groq:[], deepgram:[], ...(await decryptKeys(p, BLOB))}; PASS = p; status(''); }
     catch { alert('ভুল পাসফ্রেজ, আবার চেষ্টা করুন'); }
   }
@@ -180,6 +180,7 @@ function geminiBody(history){
 
 /* Streaming Gemini: calls onDelta with each text chunk as it arrives */
 async function streamGemini(history, onDelta){
+  if(!KEYS.gemini.length) throw new Error('Gemini key যোগ করা নেই। Settings-এ যোগ করুন।');
   const errors = [];
   for(const k of KEYS.gemini){
     let started = false, full = '';
@@ -210,15 +211,16 @@ async function streamGemini(history, onDelta){
       }
       return full;
     } catch(e){
-      if(started) throw e;          // already showing text: do not duplicate with another provider
+      if(started) throw e;
       errors.push('Gemini: ' + e.message);
     }
   }
-  throw new Error(errors.join(' | ') || 'Gemini key নেই');
+  throw new Error(errors.join(' | '));
 }
 
 /* Fallback: Groq (non-streaming) */
 async function askGroq(history){
+  if(!KEYS.groq.length) throw new Error('Groq key নেই');
   const errors = [];
   for(const k of KEYS.groq){
     try {
@@ -235,7 +237,7 @@ async function askGroq(history){
       return j.choices[0].message.content;
     } catch(e){ errors.push('Groq: ' + e.message); }
   }
-  throw new Error(errors.join(' | ') || 'কোনো API key যোগ করা নেই');
+  throw new Error(errors.join(' | '));
 }
 
 /* ---------- Speech queue: sentences are fetched in parallel and played in order ---------- */
@@ -257,7 +259,7 @@ function enqueueSpeak(text){
   if(!clean) return;
   const useDG = S.tts === 'deepgram' && KEYS.deepgram[0];
   const job = useDG ? fetchDG(clean.slice(0, 2000)) : null;
-  if(job) job.catch(() => {});       // avoid unhandled rejection; error is reported when played
+  if(job) job.catch(() => {});
   ttsQueue.push({text: clean, job, gen: ttsGen});
   if(!ttsPlaying) playQueue();
 }
@@ -331,11 +333,10 @@ async function handleUser(text){
 
   addMsg('user', text);
   busy = true; status('ভাবছি...');
-  addMsg('bot', '');                       // placeholder, filled while streaming
+  addMsg('bot', '');
   const botEl = $('log').lastElementChild;
   let pending = '', full = '';
 
-  // Speak each finished sentence as soon as it is complete
   const flushSentences = () => {
     const re = /[।.!?](\s|$)/g;
     let last = -1, mm;
@@ -358,7 +359,8 @@ async function handleUser(text){
     try {
       await streamGemini(HIST.slice(-20), onDelta);
     } catch(eGem){
-      if(full) throw eGem;                 // partial answer already shown
+      // Partial answer already shown, or no Groq key to fall back to: show the real Gemini error
+      if(full || !KEYS.groq.length) throw eGem;
       const reply = await askGroq(HIST.slice(-20));
       onDelta(reply);
     }
