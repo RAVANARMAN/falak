@@ -159,7 +159,7 @@ function renderChat(){
   log.lastElementChild?.scrollIntoView();
 }
 
-/* ---------- LLM: Gemini first, then Groq ---------- */
+/* ---------- LLM ---------- */
 function systemPrompt(){
   const pers = {
     normal: 'Be a helpful, balanced assistant.',
@@ -171,23 +171,55 @@ function systemPrompt(){
 Keep voice replies short and natural. When asked for code or a document, put it in a fenced code block.
 ${MEM.length ? 'Known facts about the user:\n- ' + MEM.join('\n- ') : ''}`;
 }
-async function askLLM(history){
-  const sys = systemPrompt();
+function geminiBody(history){
+  return JSON.stringify({
+    systemInstruction:{parts:[{text:systemPrompt()}]},
+    contents: history.map(m => ({role: m.role === 'user' ? 'user' : 'model', parts:[{text:m.text}]}))
+  });
+}
+
+/* Streaming Gemini: calls onDelta with each text chunk as it arrives */
+async function streamGemini(history, onDelta){
   const errors = [];
   for(const k of KEYS.gemini){
+    let started = false, full = '';
     try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${k}`, {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({
-          systemInstruction:{parts:[{text:sys}]},
-          contents: history.map(m => ({role: m.role === 'user' ? 'user' : 'model', parts:[{text:m.text}]}))
-        })
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:streamGenerateContent?alt=sse&key=${k}`, {
+        method:'POST', headers:{'Content-Type':'application/json'}, body: geminiBody(history)
       });
-      const j = await r.json();
-      if(!r.ok) throw new Error(j.error?.message || ('HTTP ' + r.status));
-      return j.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || 'উত্তর খালি এসেছে।';
-    } catch(e){ errors.push('Gemini: ' + e.message); }
+      if(!r.ok){
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error?.message || ('HTTP ' + r.status));
+      }
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while(true){
+        const {value, done} = await reader.read();
+        if(done) break;
+        buf += dec.decode(value, {stream:true});
+        let idx;
+        while((idx = buf.indexOf('\n')) >= 0){
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if(!line.startsWith('data:')) continue;
+          let j; try { j = JSON.parse(line.slice(5)); } catch { continue; }
+          const t = j.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || '';
+          if(t){ started = true; full += t; onDelta(t); }
+        }
+      }
+      return full;
+    } catch(e){
+      if(started) throw e;          // already showing text: do not duplicate with another provider
+      errors.push('Gemini: ' + e.message);
+    }
   }
+  throw new Error(errors.join(' | ') || 'Gemini key নেই');
+}
+
+/* Fallback: Groq (non-streaming) */
+async function askGroq(history){
+  const errors = [];
   for(const k of KEYS.groq){
     try {
       const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -195,7 +227,7 @@ async function askLLM(history){
         headers:{'Content-Type':'application/json', Authorization:'Bearer ' + k},
         body: JSON.stringify({
           model:'llama-3.3-70b-versatile',
-          messages:[{role:'system', content:sys}, ...history.map(m => ({role: m.role === 'user' ? 'user' : 'assistant', content:m.text}))]
+          messages:[{role:'system', content:systemPrompt()}, ...history.map(m => ({role: m.role === 'user' ? 'user' : 'assistant', content:m.text}))]
         })
       });
       const j = await r.json();
@@ -203,32 +235,146 @@ async function askLLM(history){
       return j.choices[0].message.content;
     } catch(e){ errors.push('Groq: ' + e.message); }
   }
-  throw new Error(errors.length ? errors.join(' | ') : 'কোনো API key যোগ করা নেই');
+  throw new Error(errors.join(' | ') || 'কোনো API key যোগ করা নেই');
+}
+
+/* ---------- Speech queue: sentences are fetched in parallel and played in order ---------- */
+let ttsQueue = [], ttsPlaying = false, ttsGen = 0, currentAudio = null;
+
+function stopSpeech(){
+  ttsGen++;
+  ttsQueue = [];
+  speechSynthesis.cancel();
+  if(currentAudio){ currentAudio.pause(); currentAudio = null; }
+  ttsPlaying = false;
+  $('orb').className = '';
+}
+function cleanForSpeech(t){
+  return t.replace(/```[\s\S]*?```/g, ' ').replace(/[*#_`]/g, '').replace(/\s+/g, ' ').trim();
+}
+function enqueueSpeak(text){
+  const clean = cleanForSpeech(text);
+  if(!clean) return;
+  const useDG = S.tts === 'deepgram' && KEYS.deepgram[0];
+  const job = useDG ? fetchDG(clean.slice(0, 2000)) : null;
+  if(job) job.catch(() => {});       // avoid unhandled rejection; error is reported when played
+  ttsQueue.push({text: clean, job, gen: ttsGen});
+  if(!ttsPlaying) playQueue();
+}
+async function playQueue(){
+  ttsPlaying = true;
+  $('orb').className = 'speak';
+  while(ttsQueue.length){
+    const item = ttsQueue.shift();
+    if(item.gen !== ttsGen) continue;
+    try{
+      if(item.job){
+        const url = await item.job;
+        await playUrl(url);
+      } else {
+        await speakBrowser(item.text);
+      }
+    } catch(e){
+      diag('TTS ত্রুটি: ' + e.message + ' — ফোনের ভয়েসে বলছি');
+      try{ await speakBrowser(item.text); } catch {}
+    }
+  }
+  ttsPlaying = false;
+  $('orb').className = '';
+}
+function playUrl(url){
+  return new Promise((res, rej) => {
+    const a = new Audio(url);
+    currentAudio = a;
+    a.onended = () => { currentAudio = null; res(); };
+    a.onerror = () => rej(new Error('অডিও চালানো যায়নি'));
+    a.play().catch(rej);
+  });
+}
+function speakBrowser(text){
+  return new Promise(res => {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = S.lang === 'bn' ? 'bn-BD' : 'en-US';
+    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.toLowerCase().startsWith(S.lang));
+    if(v) u.voice = v;
+    u.onend = res; u.onerror = res;
+    speechSynthesis.speak(u);
+  });
+}
+async function fetchDG(text){
+  const model = S.ttsModel || DEF.ttsModel;
+  const r = await fetch('https://api.deepgram.com/v2/speak?model=' + encodeURIComponent(model) + '&expressivity=0', {
+    method:'POST',
+    headers:{Authorization:'Token ' + KEYS.deepgram[0].trim(), 'Content-Type':'application/json'},
+    body: JSON.stringify({text})
+  });
+  if(!r.ok){
+    const msg = await r.text();
+    throw new Error('HTTP ' + r.status + ' ' + msg.slice(0, 150));
+  }
+  return URL.createObjectURL(await r.blob());
 }
 
 /* ---------- Handle a user message ---------- */
 async function handleUser(text){
   text = text.trim();
   if(!text || busy) return;
+  stopSpeech();
+
   const m = text.match(/^(মনে রাখো|remember)[:,\s]+(.+)/i);
   if(m){
     MEM.push(m[2]); save('falak.memory', MEM); renderMem();
     const r = 'ঠিক আছে, মনে রাখলাম।';
-    addMsg('user', text); addMsg('bot', r); say(r);
+    addMsg('user', text); addMsg('bot', r); enqueueSpeak(r);
     return;
   }
+
   addMsg('user', text);
   busy = true; status('ভাবছি...');
-  try{
-    const reply = await askLLM(HIST.slice(-20));
-    addMsg('bot', reply);
-    showReply(reply);
-    say(reply);
+  addMsg('bot', '');                       // placeholder, filled while streaming
+  const botEl = $('log').lastElementChild;
+  let pending = '', full = '';
+
+  // Speak each finished sentence as soon as it is complete
+  const flushSentences = () => {
+    const re = /[।.!?](\s|$)/g;
+    let last = -1, mm;
+    while((mm = re.exec(pending))) last = mm.index + 1;
+    if(last > 0){
+      const sentence = pending.slice(0, last);
+      pending = pending.slice(last);
+      enqueueSpeak(sentence);
+    }
+  };
+  const onDelta = d => {
+    full += d; pending += d;
+    botEl.textContent = full;
+    $('lastReply').textContent = full.replace(/```[\s\S]*?```/g, '[কোড/ফাইল নিচের বোতামে]');
+    $('log').lastElementChild?.scrollIntoView();
+    flushSentences();
+  };
+
+  try {
+    try {
+      await streamGemini(HIST.slice(-20), onDelta);
+    } catch(eGem){
+      if(full) throw eGem;                 // partial answer already shown
+      const reply = await askGroq(HIST.slice(-20));
+      onDelta(reply);
+    }
+    if(pending.trim()) enqueueSpeak(pending);
+    pending = '';
+    HIST[HIST.length - 1].text = full || 'উত্তর খালি এসেছে।';
+    save('falak.history', HIST);
+    showReply(full);
   } catch(e){
-    addMsg('bot', 'সমস্যা: ' + e.message);
+    HIST[HIST.length - 1].text = 'সমস্যা: ' + e.message;
+    save('falak.history', HIST);
+    renderChat();
   }
   busy = false; status('');
 }
+
 function showReply(t){
   const code = t.match(/```(\w*)\n([\s\S]*?)```/);
   lastCode = code ? {lang: code[1] || 'txt', body: code[2]} : null;
@@ -244,53 +390,11 @@ $('dl').onclick = () => {
   a.click();
 };
 
-/* ---------- Text-to-speech: Deepgram Flux (Bangla) or phone voice ---------- */
-function say(text){
-  const clean = text.replace(/```[\s\S]*?```/g, ' ').replace(/[*#_`]/g, '').slice(0, 2000);
-  $('orb').className = 'speak';
-  if(S.tts === 'deepgram' && KEYS.deepgram[0]){ speakDG(clean); return; }
-  speakBrowser(clean);
-}
-function speakBrowser(clean){
-  speechSynthesis.cancel();
-  const parts = clean.split(/(?<=[।.!?])\s+/).filter(Boolean);
-  parts.forEach((s, i) => {
-    const u = new SpeechSynthesisUtterance(s);
-    u.lang = S.lang === 'bn' ? 'bn-BD' : 'en-US';
-    const v = speechSynthesis.getVoices().find(x => x.lang && x.lang.toLowerCase().startsWith(S.lang));
-    if(v) u.voice = v;
-    if(i === parts.length - 1) u.onend = () => { $('orb').className = ''; };
-    speechSynthesis.speak(u);
-  });
-}
-async function speakDG(text){
-  try{
-    const model = S.ttsModel || DEF.ttsModel;
-    const url = 'https://api.deepgram.com/v2/speak?model=' + encodeURIComponent(model) + '&expressivity=0';
-    const r = await fetch(url, {
-      method:'POST',
-      headers:{Authorization:'Token ' + KEYS.deepgram[0].trim(), 'Content-Type':'application/json'},
-      body: JSON.stringify({text})
-    });
-    if(!r.ok){
-      const msg = await r.text();
-      throw new Error('HTTP ' + r.status + ' ' + msg.slice(0, 200));
-    }
-    const a = new Audio(URL.createObjectURL(await r.blob()));
-    a.onended = () => { $('orb').className = ''; };
-    await a.play();
-  } catch(e){
-    status('Flux TTS ব্যর্থ, ফোনের ভয়েসে বলছি');
-    diag('TTS ত্রুটি: ' + e.message);
-    speakBrowser(text);
-  }
-}
-
 /* ---------- Voice input: mic -> Deepgram streaming STT ---------- */
 async function startListen(){
   if(!KEYS.deepgram[0]){ alert('প্রথমে Settings-এ Deepgram key যোগ করুন'); return; }
   diag('শুরু হচ্ছে... মাইক্রোফোন চালু ও Deepgram-এ সংযোগ করা হচ্ছে।');
-  speechSynthesis.cancel();
+  stopSpeech();
   mstream = await navigator.mediaDevices.getUserMedia({audio:true});
   mctx = new AudioContext({sampleRate:16000});
   if(mctx.state === 'suspended') await mctx.resume();
@@ -313,7 +417,7 @@ async function startListen(){
     channels: '1',
     interim_results: 'true',
     smart_format: 'true',
-    endpointing: '400'
+    endpointing: '300'
   });
   ws = new WebSocket('wss://api.deepgram.com/v1/listen?' + params.toString(), ['token', KEYS.deepgram[0].trim()]);
   ws.binaryType = 'arraybuffer';
@@ -341,7 +445,7 @@ async function startListen(){
   ws.onclose = e => {
     if(ws !== sock) return;
     if(e.code !== 1000 && e.code !== 1005){
-      diag(`Deepgram বন্ধ হয়েছে। কোড: ${e.code}\nবার্তা: ${e.reason || '(কোনো বার্তা নেই)'}\nSettings-এ STT মডেল বদলে আবার চেষ্টা করুন।`);
+      diag(`Deepgram বন্ধ হয়েছে। কোড: ${e.code}\nবার্তা: ${e.reason || '(কোনো বার্তা নেই)'}`);
     }
     stopListen();
   };
@@ -353,7 +457,8 @@ function stopListen(){
   mstream && mstream.getTracks().forEach(t => t.stop());
   mctx && mctx.close();
   mstream = mctx = null;
-  $('mic').classList.remove('on'); $('orb').className = '';
+  $('mic').classList.remove('on');
+  if(!ttsPlaying) $('orb').className = '';
 }
 $('mic').onclick = () => {
   if(ws){ stopListen(); return; }
