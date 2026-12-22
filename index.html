@@ -332,6 +332,8 @@ async function handleUser(text){
   }
 
   addMsg('user', text);
+  // Context must END with the user's message (Gemini rejects a history ending with a model turn)
+  const context = HIST.slice(-20);
   busy = true; status('ভাবছি...');
   addMsg('bot', '');
   const botEl = $('log').lastElementChild;
@@ -357,11 +359,10 @@ async function handleUser(text){
 
   try {
     try {
-      await streamGemini(HIST.slice(-20), onDelta);
+      await streamGemini(context, onDelta);
     } catch(eGem){
-      // Partial answer already shown, or no Groq key to fall back to: show the real Gemini error
       if(full || !KEYS.groq.length) throw eGem;
-      const reply = await askGroq(HIST.slice(-20));
+      const reply = await askGroq(context);
       onDelta(reply);
     }
     if(pending.trim()) enqueueSpeak(pending);
