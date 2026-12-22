@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Falak</title>
 <style>
-:root{--bg:#0f1115;--card:#1a1d24;--fg:#eceff4;--mute:#8b93a5;--acc:#6ea8fe;--bad:#ff7b7b}
+:root{--bg:#0f1115;--card:#1a1d24;--fg:#eceff4;--mute:#8b93a5;--acc:#6ea8fe;--bad:#ff7b7b;--ok:#7bd88f}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,"Noto Sans Bengali",sans-serif;background:var(--bg);color:var(--fg);height:100vh;height:100dvh;display:flex;flex-direction:column}
 header{padding:12px 16px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #222;gap:10px}
@@ -26,6 +26,8 @@ label{font-size:14px;color:var(--mute)}
 @keyframes pulse{50%{transform:scale(1.08)}}
 .mic{display:block;margin:0 auto;width:90px;height:90px;border-radius:50%;font-size:32px;border:0;background:var(--acc);cursor:pointer}
 .mic.on{background:var(--bad)}
+.toggle{display:block;margin:16px auto 0;padding:10px 16px;border-radius:20px;border:0;background:var(--card);color:var(--fg);font-size:14px;cursor:pointer}
+.toggle.on{background:var(--ok);color:#000}
 .hide{display:none!important}
 small{color:var(--mute)}
 hr{border:0;border-top:1px solid #222;margin:16px 0}
@@ -38,6 +40,7 @@ hr{border:0;border-top:1px solid #222;margin:16px 0}
   <section id="t-home">
     <div id="orb"></div>
     <button class="mic" id="mic" title="বলুন">🎙️</button>
+    <button class="toggle" id="cont">🔁 নিরবচ্ছিন্ন কথোপকথন: বন্ধ</button>
     <p style="text-align:center"><small id="live"></small></p>
     <div id="diag"></div>
     <div id="lastReply" class="msg bot"></div>
@@ -105,6 +108,8 @@ let HIST = load('falak.history', []);
 let KEYS = {gemini:[], groq:[], deepgram:[]};
 let BLOB = load('falak.keys', null);
 let PASS = null;
+let CONTINUOUS = load('falak.continuous', false);
+let userStopped = false;             // true when the user taps the mic to stop
 let ws = null, mctx = null, mstream = null, buf = '', busy = false, lastCode = null;
 
 function status(t){ $('status').textContent = t; }
@@ -283,6 +288,7 @@ async function playQueue(){
   }
   ttsPlaying = false;
   $('orb').className = '';
+  maybeResumeListening();          // reply finished: listen again in continuous mode
 }
 function playUrl(url){
   return new Promise((res, rej) => {
@@ -332,8 +338,7 @@ async function handleUser(text){
   }
 
   addMsg('user', text);
-  // Context must END with the user's message (Gemini rejects a history ending with a model turn)
-  const context = HIST.slice(-20);
+  const context = HIST.slice(-20);     // must end with the user's message
   busy = true; status('ভাবছি...');
   addMsg('bot', '');
   const botEl = $('log').lastElementChild;
@@ -362,8 +367,7 @@ async function handleUser(text){
       await streamGemini(context, onDelta);
     } catch(eGem){
       if(full || !KEYS.groq.length) throw eGem;
-      const reply = await askGroq(context);
-      onDelta(reply);
+      onDelta(await askGroq(context));
     }
     if(pending.trim()) enqueueSpeak(pending);
     pending = '';
@@ -376,6 +380,7 @@ async function handleUser(text){
     renderChat();
   }
   busy = false; status('');
+  if(!ttsPlaying) maybeResumeListening();   // no audio to wait for (text chat or error)
 }
 
 function showReply(t){
@@ -393,9 +398,36 @@ $('dl').onclick = () => {
   a.click();
 };
 
+/* ---------- Continuous conversation ---------- */
+function setContinuous(on){
+  CONTINUOUS = on;
+  save('falak.continuous', on);
+  save('falak.continuous', on);
+  $('cont').classList.toggle('on', on);
+  $('cont').textContent = '🔁 নিরবচ্ছিন্ন কথোপকথন: ' + (on ? 'চালু' : 'বন্ধ');
+}
+$('cont').onclick = () => {
+  setContinuous(!CONTINUOUS);
+  if(CONTINUOUS){
+    userStopped = false;
+    maybeResumeListening();
+  } else if(ws){
+    userStopped = true; stopListen();
+  }
+};
+function maybeResumeListening(){
+  if(!CONTINUOUS || userStopped || ws || busy || ttsPlaying) return;
+  if(!KEYS.deepgram[0]){ diag('নিরবচ্ছিন্ন মোডের জন্য Deepgram key লাগবে।'); return; }
+  setTimeout(() => {
+    if(!CONTINUOUS || userStopped || ws || busy || ttsPlaying) return;
+    startListen().catch(e => diag('মাইক্রোফোন ত্রুটি: ' + e.message));
+  }, 300);
+}
+
 /* ---------- Voice input: mic -> Deepgram streaming STT ---------- */
 async function startListen(){
   if(!KEYS.deepgram[0]){ alert('প্রথমে Settings-এ Deepgram key যোগ করুন'); return; }
+  if(ws) return;
   diag('শুরু হচ্ছে... মাইক্রোফোন চালু ও Deepgram-এ সংযোগ করা হচ্ছে।');
   stopSpeech();
   mstream = await navigator.mediaDevices.getUserMedia({audio:true});
@@ -405,10 +437,10 @@ async function startListen(){
   const proc = mctx.createScriptProcessor(4096, 1, 1);
   const mute = mctx.createGain(); mute.gain.value = 0;
   proc.onaudioprocess = e => {
-    if(!ws || ws.readyState !== 1) return;
+    if(!sock || sock.readyState !== 1) return;
     const f = e.inputBuffer.getChannelData(0), out = new Int16Array(f.length);
     for(let i = 0; i < f.length; i++){ const s = Math.max(-1, Math.min(1, f[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
-    ws.send(out.buffer);
+    sock.send(out.buffer);
   };
   src.connect(proc); proc.connect(mute); mute.connect(mctx.destination);
 
@@ -422,16 +454,21 @@ async function startListen(){
     smart_format: 'true',
     endpointing: '300'
   });
-  ws = new WebSocket('wss://api.deepgram.com/v1/listen?' + params.toString(), ['token', KEYS.deepgram[0].trim()]);
-  ws.binaryType = 'arraybuffer';
+  const sock = new WebSocket('wss://api.deepgram.com/v1/listen?' + params.toString(), ['token', KEYS.deepgram[0].trim()]);
+  sock.binaryType = 'arraybuffer';
+  ws = sock;
+  let errored = false;
 
-  ws.onopen = () => {
+  sock.onopen = () => {
+    if(ws !== sock) return;
     $('mic').classList.add('on'); $('orb').className = 'listen';
-    status('শুনছি...'); diag('Deepgram সংযুক্ত হয়েছে। কথা বলুন।');
+    status(CONTINUOUS ? 'কথা বলুন (নিরবচ্ছিন্ন)' : 'শুনছি...');
+    diag('Deepgram সংযুক্ত হয়েছে। কথা বলুন।');
   };
-  ws.onmessage = e => {
+  sock.onmessage = e => {
+    if(ws !== sock) return;
     const d = JSON.parse(e.data);
-    if(d.type === 'Error' || d.err_code){ diag('Deepgram ত্রুটি: ' + (d.err_msg || d.description || JSON.stringify(d))); return; }
+    if(d.type === 'Error' || d.err_code){ errored = true; diag('Deepgram ত্রুটি: ' + (d.err_msg || d.description || JSON.stringify(d))); return; }
     if(d.type !== 'Results') return;
     const t = d.channel?.alternatives?.[0]?.transcript || '';
     if(d.is_final){ buf += (buf ? ' ' : '') + t; $('live').textContent = buf; }
@@ -441,30 +478,32 @@ async function startListen(){
       stopListen(); handleUser(q);
     }
   };
-  ws.onerror = () => {
+  sock.onerror = () => {
+    errored = true;
     diag('WebSocket ত্রুটি। সম্ভাব্য কারণ: key ভুল, মডেল বা ভাষা সাপোর্ট না করা, বা নেটওয়ার্ক।');
   };
-  const sock = ws;
-  ws.onclose = e => {
-    if(ws !== sock) return;
-    if(e.code !== 1000 && e.code !== 1005){
-      diag(`Deepgram বন্ধ হয়েছে। কোড: ${e.code}\nবার্তা: ${e.reason || '(কোনো বার্তা নেই)'}`);
-    }
+  sock.onclose = e => {
+    if(ws !== sock) return;            // already stopped on purpose
+    if(e.code !== 1000 && e.code !== 1005) diag(`Deepgram বন্ধ হয়েছে। কোড: ${e.code}\nবার্তা: ${e.reason || '(কোনো বার্তা নেই)'}`);
     stopListen();
+    if(CONTINUOUS && !userStopped && !errored) setTimeout(maybeResumeListening, 1000);
   };
 }
 function stopListen(){
-  try { if(ws && ws.readyState === 1) ws.send(JSON.stringify({type:'CloseStream'})); } catch {}
-  try { ws && ws.close(); } catch {}
+  const sock = ws;
   ws = null;
+  try { if(sock && sock.readyState === 1) sock.send(JSON.stringify({type:'CloseStream'})); } catch {}
+  try { sock && sock.close(); } catch {}
   mstream && mstream.getTracks().forEach(t => t.stop());
   mctx && mctx.close();
   mstream = mctx = null;
+  buf = '';
   $('mic').classList.remove('on');
   if(!ttsPlaying) $('orb').className = '';
 }
 $('mic').onclick = () => {
-  if(ws){ stopListen(); return; }
+  if(ws){ userStopped = true; stopListen(); return; }
+  userStopped = false;
   startListen().catch(e => { diag('মাইক্রোফোন ত্রুটি: ' + e.message); });
 };
 
@@ -554,9 +593,10 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
 });
 
 /* ---------- Start ---------- */
+setContinuous(CONTINUOUS);
 fillSettings(); renderMem(); renderChat(); renderKeys();
 if(!BLOB) status('Settings-এ API key যোগ করুন');
-unlock();
+unlock().then(() => { if(CONTINUOUS) { userStopped = false; maybeResumeListening(); } });
 </script>
 </body>
 </html>
